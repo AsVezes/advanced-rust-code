@@ -1,0 +1,135 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index e207ea56672e37c0c06a896ad3bd973703e125ed..4dfdac1b35422662241a4efa8f80f3e2307df2ae 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -15,3 +15,9 @@ mod view;
+ pub use destination::Destination;
+ pub use inspect::inspect_frames;
+ pub use view::limit_view;
++
++mod source;
++mod transform;
++
++pub use source::FrameSource;
++pub use transform::{Reading, ReadingError, Temperature, Transform};
+diff --git a/src/source.rs b/src/source.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ef3d8b4f7c0e4b9fdb4079e29038aceb048843a
+--- /dev/null
++++ b/src/source.rs
+@@ -0,0 +1,46 @@
++use std::io::Read;
++
++use crate::{Decoder, FrameError};
++
++/// The frame may borrow from this source for the duration of the current step.
++pub trait FrameSource {
++    type Frame<'a>: AsRef<[u8]>
++    where
++        Self: 'a;
++
++    fn next(&mut self) -> Result<Option<Self::Frame<'_>>, FrameError>;
++}
++
++impl<R: Read> FrameSource for Decoder<R> {
++    type Frame<'a>
++        = &'a [u8]
++    where
++        Self: 'a;
++
++    fn next(&mut self) -> Result<Option<Self::Frame<'_>>, FrameError> {
++        self.next_frame()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn owned_frames<S: FrameSource>(source: &mut S) -> Result<Vec<Vec<u8>>, FrameError> {
++        let mut frames = Vec::new();
++        while let Some(frame) = source.next()? {
++            frames.push(frame.as_ref().to_vec());
++        }
++        Ok(frames)
++    }
++
++    #[test]
++    fn generic_consumer_observes_the_same_frames_as_the_decoder() {
++        let input = &b"\x00\x03abc\x00\x01z"[..];
++        let mut source = Decoder::new(input, 3);
++        assert_eq!(
++            owned_frames(&mut source).unwrap(),
++            [b"abc".to_vec(), b"z".to_vec()]
++        );
++    }
++}
+diff --git a/src/transform.rs b/src/transform.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..81c9c1f4a238304e83d2731ec5177bc443d60e5c
+--- /dev/null
++++ b/src/transform.rs
+@@ -0,0 +1,63 @@
++use std::num::ParseIntError;
++use std::str::{self, Utf8Error};
++
++pub trait Transform {
++    type Record;
++    type Error;
++
++    fn transform(&mut self, frame: &[u8]) -> Result<Self::Record, Self::Error>;
++}
++
++pub struct Temperature;
++
++#[derive(Debug, PartialEq, Eq)]
++pub struct Reading {
++    pub sensor: String,
++    pub value: i32,
++}
++
++#[derive(Debug)]
++pub enum ReadingError {
++    Utf8(Utf8Error),
++    MissingSeparator,
++    EmptySensor,
++    InvalidValue(ParseIntError),
++}
++
++impl Transform for Temperature {
++    type Record = Reading;
++    type Error = ReadingError;
++
++    fn transform(&mut self, frame: &[u8]) -> Result<Reading, ReadingError> {
++        let text = str::from_utf8(frame).map_err(ReadingError::Utf8)?;
++        let (sensor, value) = text.split_once('=').ok_or(ReadingError::MissingSeparator)?;
++        if sensor.is_empty() {
++            return Err(ReadingError::EmptySensor);
++        }
++        Ok(Reading {
++            sensor: sensor.to_owned(),
++            value: value.parse().map_err(ReadingError::InvalidValue)?,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_one_record_and_reports_invalid_integer() {
++        let mut transform = Temperature;
++        assert_eq!(
++            transform.transform(b"lab=-2").unwrap(),
++            Reading {
++                sensor: "lab".into(),
++                value: -2
++            }
++        );
++        assert!(matches!(
++            transform.transform(b"lab=no"),
++            Err(ReadingError::InvalidValue(_))
++        ));
++    }
++}

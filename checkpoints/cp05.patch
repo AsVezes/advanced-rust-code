@@ -1,0 +1,64 @@
+diff --git a/src/frame.rs b/src/frame.rs
+index 563fd091f6e6b1ec32ad4b6a94b28336aebb3bd4..417627cd07e54d27ea049dd06b27b033b274f5dd 100644
+--- a/src/frame.rs
++++ b/src/frame.rs
+@@ -38,3 +38,46 @@ mod tests {
+         );
+     }
+ }
++
++/// Encode one nonempty payload with the same size rules used by the decoder.
++pub fn encode_frame(payload: &[u8], limit: usize) -> Result<Vec<u8>, HeaderError> {
++    let declared = payload.len();
++    let limit = limit.min(usize::from(u16::MAX));
++    if declared > limit {
++        return Err(HeaderError::TooLarge { declared, limit });
++    }
++    if declared == 0 {
++        return Err(HeaderError::Empty);
++    }
++    let mut output = Vec::with_capacity(2 + declared);
++    output.extend_from_slice(&(declared as u16).to_be_bytes());
++    output.extend_from_slice(payload);
++    Ok(output)
++}
++
++#[cfg(test)]
++mod encoding_tests {
++    use super::*;
++    use crate::Decoder;
++
++    #[test]
++    fn format_matches_golden_bytes_and_round_trips() {
++        let encoded = encode_frame(b"lab=-2", 8).unwrap();
++        assert_eq!(encoded, b"\x00\x06lab=-2");
++        let mut decoder = Decoder::new(encoded.as_slice(), 8);
++        assert_eq!(decoder.next_frame().unwrap(), Some(&b"lab=-2"[..]));
++        assert_eq!(decoder.next_frame().unwrap(), None);
++    }
++
++    #[test]
++    fn rejects_length_that_cannot_be_represented_on_wire() {
++        let input = vec![0; usize::from(u16::MAX) + 1];
++        assert_eq!(
++            encode_frame(&input, usize::MAX),
++            Err(HeaderError::TooLarge {
++                declared: 65536,
++                limit: 65535
++            })
++        );
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index c7faf6d0665dde7103ac1bf9ec9d765bb5762d62..b1c5a8119a75ed4fa9a1353cac5412b8f1264f05 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,7 +2,7 @@
+ 
+ mod frame;
+ 
+-pub use frame::{HeaderError, payload_length};
++pub use frame::{HeaderError, encode_frame, payload_length};
+ 
+ mod decoder;
+ 

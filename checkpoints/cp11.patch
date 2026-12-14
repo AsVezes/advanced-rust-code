@@ -1,0 +1,287 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1f5faa4b122d9f7a1bcde955ff4a10fbf813eb07..cb52770136196e40b0d14e2428acf82a44c48cfa 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,12 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "bytes"
++version = "1.12.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
++
+ [[package]]
+ name = "equivalent"
+ version = "1.0.3"
+@@ -30,6 +36,12 @@ version = "2.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+ 
++[[package]]
++name = "pin-project-lite"
++version = "0.2.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
++
+ [[package]]
+ name = "proc-macro-crate"
+ version = "3.5.0"
+@@ -62,6 +74,7 @@ name = "sensor-ingest"
+ version = "0.1.0"
+ dependencies = [
+  "sensor-ingest-macros",
++ "tokio",
+ ]
+ 
+ [[package]]
+@@ -105,6 +118,16 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "tokio"
++version = "1.51.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a13e32eacd0222f9658be2ccbd83b718bfd9bfb0d54b5921913c184cb86124a5"
++dependencies = [
++ "bytes",
++ "pin-project-lite",
++]
++
+ [[package]]
+ name = "toml_datetime"
+ version = "1.1.3+spec-1.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 54e516ff28a3c75da8257cf17afd7a7fd78ec5ea..f1ed3003167b9531e60a17d41b3b04ae734151d5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,9 +7,11 @@ publish = false
+ [features]
+ default = ["reporting"]
+ reporting = []
++async-io = ["dep:tokio"]
+ derive = ["dep:sensor-ingest-macros"]
+ 
+ [dependencies]
++tokio = { version = "=1.51.6", features = ["io-util", "rt"], optional = true }
+ sensor-ingest-macros = { path = "macros", optional = true }
+ 
+ [workspace]
+diff --git a/src/async_decoder.rs b/src/async_decoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6076ca37bac13b605c0322d7b6aeed73e4628bdb
+--- /dev/null
++++ b/src/async_decoder.rs
+@@ -0,0 +1,197 @@
++//! Incremental async framing with progress stored in the decoder.
++
++use std::io;
++use tokio::io::{AsyncRead, AsyncReadExt};
++
++use crate::{FrameError, payload_length};
++
++pub struct AsyncDecoder<R> {
++    input: R,
++    limit: usize,
++    header: [u8; 2],
++    header_read: usize,
++    buffer: Vec<u8>,
++    payload_read: usize,
++    reading_payload: bool,
++    terminal: bool,
++}
++
++impl<R: AsyncRead + Unpin> AsyncDecoder<R> {
++    pub fn new(input: R, limit: usize) -> Self {
++        Self {
++            input,
++            limit,
++            header: [0; 2],
++            header_read: 0,
++            buffer: Vec::new(),
++            payload_read: 0,
++            reading_payload: false,
++            terminal: false,
++        }
++    }
++
++    /// Read one frame. Dropping a pending call retains framing progress.
++    ///
++    /// The reader uses a cancel-safe single read at each suspension. Clean EOF
++    /// or the first framing or I/O error makes the decoder terminal.
++    pub async fn next_frame(&mut self) -> Result<Option<&[u8]>, FrameError> {
++        if self.terminal {
++            return Ok(None);
++        }
++        match self.read_frame().await {
++            Ok(true) => Ok(Some(&self.buffer)),
++            Ok(false) => {
++                self.terminal = true;
++                Ok(None)
++            }
++            Err(error) => {
++                self.terminal = true;
++                Err(error)
++            }
++        }
++    }
++
++    async fn read_frame(&mut self) -> Result<bool, FrameError> {
++        if !self.reading_payload {
++            fill(&mut self.input, &mut self.header, &mut self.header_read).await?;
++            if self.header_read == 0 {
++                return Ok(false);
++            }
++            require_full(2, self.header_read)?;
++
++            let length =
++                payload_length(self.header, self.limit).map_err(FrameError::InvalidLength)?;
++            self.buffer.resize(length, 0);
++            self.reading_payload = true;
++        }
++        fill(&mut self.input, &mut self.buffer, &mut self.payload_read).await?;
++        require_full(self.buffer.len(), self.payload_read)?;
++        self.header_read = 0;
++        self.payload_read = 0;
++        self.reading_payload = false;
++        Ok(true)
++    }
++}
++
++async fn fill(
++    input: &mut (impl AsyncRead + Unpin),
++    bytes: &mut [u8],
++    received: &mut usize,
++) -> Result<(), FrameError> {
++    while *received < bytes.len() {
++        match input.read(&mut bytes[*received..]).await {
++            Ok(0) => break,
++            Ok(count) => *received += count,
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++            Err(error) => return Err(FrameError::Io(error)),
++        }
++    }
++    Ok(())
++}
++
++fn require_full(expected: usize, received: usize) -> Result<(), FrameError> {
++    if expected == received {
++        Ok(())
++    } else {
++        Err(FrameError::Truncated { expected, received })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Decoder, HeaderError};
++    use std::{
++        future::{Future, poll_fn},
++        pin::pin,
++        task::Poll,
++    };
++    use tokio::io::{AsyncWriteExt, duplex};
++
++    #[test]
++    fn fragmented_frames_match_the_sync_oracle() {
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let input = &b"\x00\x03abc\x00\x01z"[..];
++            let (mut writer, reader) = duplex(1);
++            let task = tokio::spawn(async move {
++                writer.write_all(input).await.unwrap();
++            });
++
++            let mut oracle = Decoder::new(input, 3);
++            let mut decoder = AsyncDecoder::new(reader, 3);
++            while let Some(expected) = oracle.next_frame().unwrap() {
++                assert_eq!(decoder.next_frame().await.unwrap(), Some(expected));
++            }
++            assert_eq!(decoder.next_frame().await.unwrap(), None);
++            task.await.unwrap();
++        });
++    }
++
++    #[test]
++    fn rejects_truncation_and_invalid_length_with_the_same_causes() {
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            for (bytes, expected, received) in [(&b"\x00"[..], 2, 1), (&b"\x00\x03a"[..], 3, 1)] {
++                let mut decoder = AsyncDecoder::new(bytes, 3);
++                assert!(matches!(
++                    decoder.next_frame().await,
++                    Err(FrameError::Truncated { expected: e, received: r })
++                        if (e, r) == (expected, received)
++                ));
++                assert_eq!(decoder.next_frame().await.unwrap(), None);
++            }
++
++            let mut oversized = AsyncDecoder::new(&b"\x00\x04"[..], 3);
++            assert!(matches!(
++                oversized.next_frame().await,
++                Err(FrameError::InvalidLength(HeaderError::TooLarge {
++                    declared: 4,
++                    limit: 3,
++                }))
++            ));
++        });
++    }
++
++    #[test]
++    fn dropping_pending_step_preserves_a_partial_header_and_payload() {
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let (mut writer, reader) = duplex(4);
++            let mut decoder = AsyncDecoder::new(reader, 3);
++
++            writer.write_all(b"\x00").await.unwrap();
++            {
++                let mut step = pin!(decoder.next_frame());
++                poll_fn(|cx| {
++                    assert!(step.as_mut().poll(cx).is_pending());
++                    Poll::Ready(())
++                })
++                .await;
++            }
++            assert_eq!(decoder.header_read, 1);
++
++            writer.write_all(b"\x03a").await.unwrap();
++            {
++                let mut step = pin!(decoder.next_frame());
++                poll_fn(|cx| {
++                    assert!(step.as_mut().poll(cx).is_pending());
++                    Poll::Ready(())
++                })
++                .await;
++            }
++            assert_eq!(decoder.payload_read, 1);
++
++            writer.write_all(b"bc").await.unwrap();
++            drop(writer);
++            assert_eq!(decoder.next_frame().await.unwrap(), Some(&b"abc"[..]));
++            assert_eq!(decoder.next_frame().await.unwrap(), None);
++        });
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 923fd0d7c5776a8babe83e211880d50f3455cdd6..0f052aae944dd29e733dfbe7440739cad157e00b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -44,3 +44,8 @@ pub use sensor_ingest_macros::{RecordSchema, field_names, label};
+ 
+ mod concurrent;
+ pub use concurrent::{ConcurrentError, ingest_concurrent};
++
++#[cfg(feature = "async-io")]
++mod async_decoder;
++#[cfg(feature = "async-io")]
++pub use async_decoder::AsyncDecoder;

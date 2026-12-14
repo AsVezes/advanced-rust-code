@@ -1,0 +1,226 @@
+diff --git a/src/config.rs b/src/config.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4019b21715c46874f96e15743ce1838e40a787af
+--- /dev/null
++++ b/src/config.rs
+@@ -0,0 +1,35 @@
++use std::io::Read;
++
++use crate::Decoder;
++
++pub struct NeedsLimit;
++pub struct WithLimit(usize);
++pub struct DecoderBuilder<S>(S);
++
++impl DecoderBuilder<NeedsLimit> {
++    pub fn new() -> Self {
++        Self(NeedsLimit)
++    }
++
++    pub fn limit(self, bytes: usize) -> Result<DecoderBuilder<WithLimit>, InvalidLimit> {
++        if !(1..=usize::from(u16::MAX)).contains(&bytes) {
++            return Err(InvalidLimit(bytes));
++        }
++        Ok(DecoderBuilder(WithLimit(bytes)))
++    }
++}
++
++impl Default for DecoderBuilder<NeedsLimit> {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl DecoderBuilder<WithLimit> {
++    pub fn open<R: Read>(self, input: R) -> Decoder<R> {
++        Decoder::new(input, self.0.0)
++    }
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub struct InvalidLimit(pub usize);
+diff --git a/src/decoder.rs b/src/decoder.rs
+index 70b27417081950df8ef9972c618bda480649f4f9..d8bac95bcb32871f88b73a10309435c60c100fbf 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -9,6 +9,31 @@ pub enum FrameError {
+     Io(io::Error),
+ }
+ 
++impl std::fmt::Display for FrameError {
++    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::InvalidLength(error) => error.fmt(output),
++            Self::Truncated { expected, received } => {
++                write!(
++                    output,
++                    "incomplete frame: expected {expected} bytes, received {received}"
++                )
++            }
++            Self::Io(error) => error.fmt(output),
++        }
++    }
++}
++
++impl std::error::Error for FrameError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::InvalidLength(error) => Some(error),
++            Self::Io(error) => Some(error),
++            Self::Truncated { .. } => None,
++        }
++    }
++}
++
+ pub struct Decoder<R> {
+     input: R,
+     buffer: Vec<u8>,
+diff --git a/src/frame.rs b/src/frame.rs
+index 417627cd07e54d27ea049dd06b27b033b274f5dd..26293968948085d26f12be947ee48cafccaedc52 100644
+--- a/src/frame.rs
++++ b/src/frame.rs
+@@ -5,6 +5,19 @@ pub enum HeaderError {
+     TooLarge { declared: usize, limit: usize },
+ }
+ 
++impl std::fmt::Display for HeaderError {
++    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Empty => write!(output, "empty frame"),
++            Self::TooLarge { declared, limit } => {
++                write!(output, "declared length {declared} exceeds limit {limit}")
++            }
++        }
++    }
++}
++
++impl std::error::Error for HeaderError {}
++
+ /// Decode a two-byte unsigned big-endian length and check the configured limit.
+ pub fn payload_length(prefix: [u8; 2], limit: usize) -> Result<usize, HeaderError> {
+     let declared = usize::from(u16::from_be_bytes(prefix));
+diff --git a/src/ingest.rs b/src/ingest.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..da40082523dc392f32d96f9827a00e30293e4cf5
+--- /dev/null
++++ b/src/ingest.rs
+@@ -0,0 +1,73 @@
++use std::{fmt, io, io::Read};
++
++use crate::{Decoder, FrameError, Reading, ReadingError, Sink, Transform};
++
++#[derive(Debug)]
++#[non_exhaustive]
++pub enum IngestError {
++    Framing(FrameError),
++    Record(ReadingError),
++    Destination(io::Error),
++}
++
++impl fmt::Display for IngestError {
++    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let stage = match self {
++            Self::Framing(_) => "framing",
++            Self::Record(_) => "record validation",
++            Self::Destination(_) => "destination",
++        };
++        write!(output, "ingestion stopped during {stage}")
++    }
++}
++
++impl std::error::Error for IngestError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        Some(match self {
++            Self::Framing(error) => error,
++            Self::Record(error) => error,
++            Self::Destination(error) => error,
++        })
++    }
++}
++
++/// Deliver until EOF or the first error. Earlier deliveries are retained.
++pub fn ingest<R, T, S>(
++    decoder: &mut Decoder<R>,
++    policy: &mut T,
++    destination: &mut S,
++) -> Result<usize, IngestError>
++where
++    R: Read,
++    T: Transform<Record = Reading, Error = ReadingError>,
++    S: Sink + ?Sized,
++{
++    let mut delivered = 0;
++    while let Some(frame) = decoder.next_frame().map_err(IngestError::Framing)? {
++        let record = policy.transform(frame).map_err(IngestError::Record)?;
++        destination
++            .record(&record)
++            .map_err(IngestError::Destination)?;
++        delivered += 1;
++    }
++    Ok(delivered)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Destination, Temperature, encode_frame};
++
++    #[test]
++    fn malformed_record_stops_without_discarding_prior_delivery() {
++        let mut input = encode_frame(b"lab=2", 8).unwrap();
++        input.extend(encode_frame(b"invalid", 8).unwrap());
++        let mut decoder = Decoder::new(input.as_slice(), 8);
++        let mut sink = Destination::new(Vec::new());
++        assert!(matches!(
++            ingest(&mut decoder, &mut Temperature, &mut sink),
++            Err(IngestError::Record(ReadingError::MissingSeparator))
++        ));
++        assert_eq!(sink.finish().unwrap(), b"lab=2\n");
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index b1c5a8119a75ed4fa9a1353cac5412b8f1264f05..525a9d98c8f633346b12fc46c47e9cbae78d495f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,3 +21,9 @@ mod transform;
+ 
+ pub use source::FrameSource;
+ pub use transform::{Reading, ReadingError, Temperature, Transform};
++
++mod config;
++mod ingest;
++
++pub use config::{DecoderBuilder, InvalidLimit, NeedsLimit, WithLimit};
++pub use ingest::{IngestError, ingest};
+diff --git a/src/transform.rs b/src/transform.rs
+index 81c9c1f4a238304e83d2731ec5177bc443d60e5c..d6ab6d85c10013ce295d1b921597a539f97dc7bd 100644
+--- a/src/transform.rs
++++ b/src/transform.rs
+@@ -24,6 +24,27 @@ pub enum ReadingError {
+     InvalidValue(ParseIntError),
+ }
+ 
++impl std::fmt::Display for ReadingError {
++    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Utf8(_) => write!(output, "payload is not UTF-8"),
++            Self::MissingSeparator => write!(output, "payload is missing the separator"),
++            Self::EmptySensor => write!(output, "sensor name is empty"),
++            Self::InvalidValue(_) => write!(output, "reading is not a signed 32-bit integer"),
++        }
++    }
++}
++
++impl std::error::Error for ReadingError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Utf8(error) => Some(error),
++            Self::InvalidValue(error) => Some(error),
++            _ => None,
++        }
++    }
++}
++
+ impl Transform for Temperature {
+     type Record = Reading;
+     type Error = ReadingError;

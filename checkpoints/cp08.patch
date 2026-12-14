@@ -1,0 +1,382 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index d4c277718977a345a41748ddbd816fce9065c2c9..1f5faa4b122d9f7a1bcde955ff4a10fbf813eb07 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,150 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "equivalent"
++version = "1.0.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
++
++[[package]]
++name = "hashbrown"
++version = "0.17.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
++
++[[package]]
++name = "indexmap"
++version = "2.14.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
++dependencies = [
++ "equivalent",
++ "hashbrown",
++]
++
++[[package]]
++name = "memchr"
++version = "2.8.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
++
++[[package]]
++name = "proc-macro-crate"
++version = "3.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
++dependencies = [
++ "toml_edit",
++]
++
++[[package]]
++name = "proc-macro2"
++version = "1.0.107"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
++dependencies = [
++ "unicode-ident",
++]
++
++[[package]]
++name = "quote"
++version = "1.0.47"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
++dependencies = [
++ "proc-macro2",
++]
++
+ [[package]]
+ name = "sensor-ingest"
+ version = "0.1.0"
++dependencies = [
++ "sensor-ingest-macros",
++]
++
++[[package]]
++name = "sensor-ingest-macros"
++version = "0.1.0"
++dependencies = [
++ "proc-macro-crate",
++ "proc-macro2",
++ "quote",
++ "syn",
++]
++
++[[package]]
++name = "serde_core"
++version = "1.0.228"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
++dependencies = [
++ "serde_derive",
++]
++
++[[package]]
++name = "serde_derive"
++version = "1.0.228"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn",
++]
++
++[[package]]
++name = "syn"
++version = "2.0.119"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
++[[package]]
++name = "toml_datetime"
++version = "1.1.3+spec-1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
++dependencies = [
++ "serde_core",
++]
++
++[[package]]
++name = "toml_edit"
++version = "0.25.19+spec-1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dd43688c4858d7264ae1cf9a9f874a67c3feb74a883b1cd7bebd6a4ea8307218"
++dependencies = [
++ "indexmap",
++ "toml_datetime",
++ "toml_parser",
++ "winnow",
++]
++
++[[package]]
++name = "toml_parser"
++version = "1.1.5+spec-1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
++dependencies = [
++ "winnow",
++]
++
++[[package]]
++name = "unicode-ident"
++version = "1.0.27"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
++
++[[package]]
++name = "winnow"
++version = "1.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
++dependencies = [
++ "memchr",
++]
+diff --git a/Cargo.toml b/Cargo.toml
+index 00ff416d6b96f9a0013d1a559fb8600a0212e869..54e516ff28a3c75da8257cf17afd7a7fd78ec5ea 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,3 +7,10 @@ publish = false
+ [features]
+ default = ["reporting"]
+ reporting = []
++derive = ["dep:sensor-ingest-macros"]
++
++[dependencies]
++sensor-ingest-macros = { path = "macros", optional = true }
++
++[workspace]
++members = ["macros"]
+diff --git a/macros/Cargo.toml b/macros/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..d49cbb2351026a69e301ba197cc17c02b9f302b2
+--- /dev/null
++++ b/macros/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "sensor-ingest-macros"
++version = "0.1.0"
++edition = "2024"
++publish = false
++
++[lib]
++proc-macro = true
++
++[dependencies]
++proc-macro-crate = "=3.5.0"
++proc-macro2 = "=1.0.107"
++quote = "=1.0.47"
++syn = { version = "=2.0.119", features = ["full"] }
+diff --git a/macros/src/lib.rs b/macros/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..974084dadde5522c02e24bb50e24bbd1ed5296b9
+--- /dev/null
++++ b/macros/src/lib.rs
+@@ -0,0 +1,134 @@
++#![forbid(unsafe_code)]
++
++use std::collections::HashSet;
++
++use proc_macro::TokenStream;
++use proc_macro_crate::{FoundCrate, crate_name};
++use quote::{format_ident, quote};
++use syn::{
++    Data, DeriveInput, Error, Fields, Ident, ItemFn, LitStr, Result, Token, parse_macro_input,
++    punctuated::Punctuated,
++};
++
++#[proc_macro_derive(RecordSchema, attributes(record))]
++pub fn record_schema(input: TokenStream) -> TokenStream {
++    let item = parse_macro_input!(input as DeriveInput);
++    expand_schema(item)
++        .unwrap_or_else(Error::into_compile_error)
++        .into()
++}
++
++fn expand_schema(item: DeriveInput) -> Result<proc_macro2::TokenStream> {
++    let name = &item.ident;
++    if let Some(attr) = item
++        .attrs
++        .iter()
++        .find(|attr| attr.path().is_ident("record"))
++    {
++        return Err(Error::new_spanned(
++            attr,
++            "record helper belongs on a named field",
++        ));
++    }
++    let fields = match &item.data {
++        Data::Struct(item) => match &item.fields {
++            Fields::Named(fields) => &fields.named,
++            _ => return Err(Error::new_spanned(name, "expected a named-field struct")),
++        },
++        _ => return Err(Error::new_spanned(name, "expected a named-field struct")),
++    };
++    let mut seen = HashSet::new();
++    let mut labels = Vec::new();
++    for field in fields {
++        let ident = field.ident.as_ref().expect("named field");
++        let mut label = None;
++        for attr in field
++            .attrs
++            .iter()
++            .filter(|attr| attr.path().is_ident("record"))
++        {
++            let mut occurrence = None;
++            attr.parse_nested_meta(|meta| {
++                if !meta.path.is_ident("rename") {
++                    return Err(meta.error("expected rename = \"...\""));
++                }
++                if label.is_some() || occurrence.is_some() {
++                    return Err(meta.error("duplicate rename"));
++                }
++                occurrence = Some(meta.value()?.parse::<LitStr>()?);
++                Ok(())
++            })?;
++            label = Some(
++                occurrence.ok_or_else(|| Error::new_spanned(attr, "expected rename = \"...\""))?,
++            );
++        }
++        let label = label.unwrap_or_else(|| LitStr::new(&ident.to_string(), ident.span()));
++        if label.value().is_empty() {
++            return Err(Error::new_spanned(&label, "empty field label"));
++        }
++        insert_unique_label(&mut seen, &label)?;
++        labels.push(label);
++    }
++
++    let root = match crate_name("sensor-ingest")
++        .map_err(|error| Error::new_spanned(name, error.to_string()))?
++    {
++        FoundCrate::Itself => quote!(::sensor_ingest),
++        FoundCrate::Name(name) => {
++            let ident = syn::parse_str::<Ident>(&name)
++                .or_else(|_| syn::parse_str::<Ident>(&format!("r#{name}")))
++                .map_err(|_| {
++                    Error::new_spanned(&item.ident, "dependency alias is not a Rust identifier")
++                })?;
++            quote!(::#ident)
++        }
++    };
++    let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
++    Ok(quote! {
++        impl #impl_generics #root::RecordSchema for #name #ty_generics #where_clause {
++            const FIELDS: &'static [&'static str] = &[#(#labels),*];
++        }
++    })
++}
++
++fn insert_unique_label(seen: &mut HashSet<String>, label: &LitStr) -> Result<()> {
++    if seen.insert(label.value()) {
++        Ok(())
++    } else {
++        Err(Error::new_spanned(label, "duplicate field label"))
++    }
++}
++
++#[proc_macro_attribute]
++pub fn label(args: TokenStream, input: TokenStream) -> TokenStream {
++    let label = parse_macro_input!(args as LitStr);
++    let function = parse_macro_input!(input as ItemFn);
++    let visibility = &function.vis;
++    let label_name = format_ident!("{}_label", function.sig.ident);
++    quote! {
++        #function
++        #visibility fn #label_name() -> &'static str {
++            #label
++        }
++    }
++    .into()
++}
++
++#[proc_macro]
++pub fn field_names(input: TokenStream) -> TokenStream {
++    let names = parse_macro_input!(input with Punctuated::<Ident, Token![,]>::parse_terminated);
++    let mut seen = HashSet::new();
++    let mut literals = Vec::new();
++    for name in names {
++        let literal = LitStr::new(&name.to_string(), name.span());
++        if let Err(error) = insert_unique_label(&mut seen, &literal) {
++            return error.to_compile_error().into();
++        }
++        literals.push(literal);
++    }
++    quote!({
++        let fields: &'static [&'static str] = &[#(#literals),*];
++        fields
++    })
++    .into()
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 9f87e6c0101df69fa0161fab5f5b42ce848316d9..c16dc008d0cb2824515c8edd1519f99a465c812b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -32,3 +32,12 @@ pub use ingest::{IngestError, ingest};
+ mod report;
+ #[cfg(feature = "reporting")]
+ pub use report::Summary;
++
++#[cfg(feature = "derive")]
++extern crate self as sensor_ingest;
++
++mod schema;
++pub use schema::RecordSchema;
++
++#[cfg(feature = "derive")]
++pub use sensor_ingest_macros::{RecordSchema, field_names, label};
+diff --git a/src/schema.rs b/src/schema.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..358c59d9ccd556e7817146d32d0f89a2518bc143
+--- /dev/null
++++ b/src/schema.rs
+@@ -0,0 +1,29 @@
++/// An ordered vocabulary for a record. It does not parse values.
++pub trait RecordSchema {
++    const FIELDS: &'static [&'static str];
++}
++
++impl RecordSchema for crate::Reading {
++    const FIELDS: &'static [&'static str] = &["sensor", "value"];
++}
++
++#[cfg(all(test, feature = "derive"))]
++mod tests {
++    use super::*;
++
++    #[derive(crate::RecordSchema)]
++    #[allow(dead_code)]
++    struct Derived<'a, T>
++    where
++        T: 'a,
++    {
++        sensor: &'a str,
++        #[record(rename = "value")]
++        raw_value: T,
++    }
++
++    #[test]
++    fn generated_descriptor_matches_handwritten_descriptor() {
++        assert_eq!(Derived::<i32>::FIELDS, crate::Reading::FIELDS);
++    }
++}

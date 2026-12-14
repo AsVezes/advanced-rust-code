@@ -1,0 +1,150 @@
+diff --git a/src/decoder.rs b/src/decoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..70b27417081950df8ef9972c618bda480649f4f9
+--- /dev/null
++++ b/src/decoder.rs
+@@ -0,0 +1,132 @@
++use std::io::{self, Read};
++
++use crate::{HeaderError, payload_length};
++
++#[derive(Debug)]
++pub enum FrameError {
++    InvalidLength(HeaderError),
++    Truncated { expected: usize, received: usize },
++    Io(io::Error),
++}
++
++pub struct Decoder<R> {
++    input: R,
++    buffer: Vec<u8>,
++    limit: usize,
++    terminal: bool,
++}
++
++impl<R: Read> Decoder<R> {
++    pub fn new(input: R, limit: usize) -> Self {
++        Self {
++            input,
++            buffer: Vec::new(),
++            limit,
++            terminal: false,
++        }
++    }
++
++    /// Return a view valid until the decoder is used again.
++    ///
++    /// EOF or the first error ends this decoder. A failed decoder cannot
++    /// identify another frame boundary.
++    pub fn next_frame(&mut self) -> Result<Option<&[u8]>, FrameError> {
++        if self.terminal {
++            return Ok(None);
++        }
++        self.terminal = true;
++        let mut header = [0; 2];
++        let received = fill(&mut self.input, &mut header)?;
++        if received == 0 {
++            return Ok(None);
++        }
++        expect_count(2, received)?;
++        let length = payload_length(header, self.limit).map_err(FrameError::InvalidLength)?;
++        self.buffer.resize(length, 0);
++        let received = fill(&mut self.input, &mut self.buffer)?;
++        expect_count(length, received)?;
++        self.terminal = false;
++        Ok(Some(&self.buffer))
++    }
++}
++
++fn fill(mut source: impl Read, output: &mut [u8]) -> Result<usize, FrameError> {
++    let mut count = 0;
++    while count < output.len() {
++        match source.read(&mut output[count..]) {
++            Ok(0) => break,
++            Ok(read) => count += read,
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++            Err(error) => return Err(FrameError::Io(error)),
++        }
++    }
++    Ok(count)
++}
++
++fn expect_count(expected: usize, received: usize) -> Result<(), FrameError> {
++    if expected == received {
++        Ok(())
++    } else {
++        Err(FrameError::Truncated { expected, received })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    struct SingleByte<R>(R);
++
++    impl<R: Read> Read for SingleByte<R> {
++        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++            let length = buf.len().min(1);
++            self.0.read(&mut buf[..length])
++        }
++    }
++
++    #[test]
++    fn combines_short_reads_and_reuses_storage() {
++        let input = SingleByte(&b"\x00\x03abc\x00\x01z"[..]);
++        let mut decoder = Decoder::new(input, 3);
++        let first = decoder.next_frame().unwrap().unwrap();
++        let original_address = first.as_ptr();
++        assert_eq!(first, b"abc");
++        let second = decoder.next_frame().unwrap().unwrap();
++        assert_eq!(second, b"z");
++        assert_eq!(second.as_ptr(), original_address);
++        assert_eq!(decoder.next_frame().unwrap(), None);
++    }
++
++    #[test]
++    fn distinguishes_partial_header_from_boundary_eof() {
++        let mut decoder = Decoder::new(&b"\x00"[..], 3);
++        assert!(matches!(
++            decoder.next_frame(),
++            Err(FrameError::Truncated {
++                expected: 2,
++                received: 1
++            })
++        ));
++        assert_eq!(decoder.next_frame().unwrap(), None);
++    }
++
++    #[test]
++    fn rejects_truncated_and_oversize_payloads() {
++        let mut truncated = Decoder::new(&b"\x00\x03a"[..], 3);
++        assert!(matches!(
++            truncated.next_frame(),
++            Err(FrameError::Truncated {
++                expected: 3,
++                received: 1
++            })
++        ));
++        let mut oversize = Decoder::new(&b"\x00\x04z"[..], 3);
++        assert!(matches!(
++            oversize.next_frame(),
++            Err(FrameError::InvalidLength(HeaderError::TooLarge {
++                declared: 4,
++                limit: 3
++            }))
++        ));
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 63ad07f6104c04c1f2af44ca4f029ef3b46d6a78..698520d626a467c77922335af67f2154647cf4c9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,3 +3,7 @@
+ mod frame;
+ 
+ pub use frame::{HeaderError, payload_length};
++
++mod decoder;
++
++pub use decoder::{Decoder, FrameError};

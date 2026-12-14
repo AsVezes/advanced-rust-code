@@ -1,0 +1,52 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index d2019f2dd7d91f0380641ba2ee246da2c44dd068..00ff416d6b96f9a0013d1a559fb8600a0212e869 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,3 +3,7 @@ name = "sensor-ingest"
+ version = "0.1.0"
+ edition = "2024"
+ publish = false
++
++[features]
++default = ["reporting"]
++reporting = []
+diff --git a/src/lib.rs b/src/lib.rs
+index 525a9d98c8f633346b12fc46c47e9cbae78d495f..9f87e6c0101df69fa0161fab5f5b42ce848316d9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -27,3 +27,8 @@ mod ingest;
+ 
+ pub use config::{DecoderBuilder, InvalidLimit, NeedsLimit, WithLimit};
+ pub use ingest::{IngestError, ingest};
++
++#[cfg(feature = "reporting")]
++mod report;
++#[cfg(feature = "reporting")]
++pub use report::Summary;
+diff --git a/src/report.rs b/src/report.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..55b5362758cd5deec27a68107677b5026d19529a
+--- /dev/null
++++ b/src/report.rs
+@@ -0,0 +1,21 @@
++use std::fmt::{self, Display};
++
++pub struct Summary {
++    pub delivered: usize,
++}
++
++impl Display for Summary {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(formatter, "{} records delivered", self.delivered)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn summary_has_a_documented_unit() {
++        assert_eq!(Summary { delivered: 3 }.to_string(), "3 records delivered");
++    }
++}

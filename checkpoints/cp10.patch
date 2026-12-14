@@ -1,0 +1,107 @@
+diff --git a/examples/poll_wake.rs b/examples/poll_wake.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..008be3d987e6f1b01f88fedde797c96fb2e0771d
+--- /dev/null
++++ b/examples/poll_wake.rs
+@@ -0,0 +1,101 @@
++use std::{
++    future::Future,
++    pin::{Pin, pin},
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicUsize, Ordering},
++    },
++    task::{Context, Poll, Wake, Waker},
++};
++
++#[derive(Default)]
++struct State {
++    ready: bool,
++    waiter: Option<Waker>,
++}
++
++struct Wait(Arc<Mutex<State>>);
++struct Signal(Arc<Mutex<State>>);
++
++fn latch() -> (Signal, Wait) {
++    let state = Arc::new(Mutex::new(State::default()));
++    (Signal(Arc::clone(&state)), Wait(state))
++}
++
++impl Signal {
++    fn notify(self) {
++        let waiter = {
++            let mut state = self.0.lock().unwrap();
++            state.ready = true;
++            state.waiter.take()
++        };
++        if let Some(waiter) = waiter {
++            waiter.wake();
++        }
++    }
++}
++
++impl Future for Wait {
++    type Output = ();
++
++    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
++        let current = context.waker().clone();
++        let old = {
++            let mut state = self.0.lock().unwrap();
++            if state.ready {
++                return Poll::Ready(());
++            }
++            state.waiter.replace(current)
++        };
++        drop(old);
++        Poll::Pending
++    }
++}
++
++#[derive(Default)]
++struct Notifications(AtomicUsize);
++
++impl Wake for Notifications {
++    fn wake(self: Arc<Self>) {
++        self.0.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++fn main() {
++    let (signal, wait) = latch();
++    let mut wait = pin!(wait);
++    let first = Arc::new(Notifications::default());
++    let latest = Arc::new(Notifications::default());
++    let first_waker = Waker::from(Arc::clone(&first));
++    let latest_waker = Waker::from(Arc::clone(&latest));
++
++    assert_eq!(
++        wait.as_mut().poll(&mut Context::from_waker(&first_waker)),
++        Poll::Pending
++    );
++    println!("first poll: Pending");
++    assert_eq!(
++        wait.as_mut().poll(&mut Context::from_waker(&latest_waker)),
++        Poll::Pending
++    );
++    println!("replacement poll: Pending");
++
++    signal.notify();
++    assert_eq!(first.0.load(Ordering::Relaxed), 0);
++    assert_eq!(latest.0.load(Ordering::Relaxed), 1);
++    println!("notifications: old=0 latest=1");
++    assert_eq!(
++        wait.poll(&mut Context::from_waker(&latest_waker)),
++        Poll::Ready(())
++    );
++    println!("final poll: Ready");
++
++    let (signal, wait) = latch();
++    signal.notify();
++    assert_eq!(
++        pin!(wait).poll(&mut Context::from_waker(&latest_waker)),
++        Poll::Ready(())
++    );
++    assert_eq!(latest.0.load(Ordering::Relaxed), 1);
++    println!("notification before polling: Ready");
++}

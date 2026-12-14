@@ -1,0 +1,236 @@
+diff --git a/src/async_ingest.rs b/src/async_ingest.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..48b4d4758d5ab40e33af20c779d48511c372ab09
+--- /dev/null
++++ b/src/async_ingest.rs
+@@ -0,0 +1,217 @@
++use std::{future::Future, io, pin::Pin};
++use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
++
++use crate::{AsyncDecoder, IngestError, Reading, ReadingError, Transform};
++
++/// Destination whose delivery futures can move between runtime threads.
++pub trait AsyncSink: Send {
++    fn record<'a>(
++        &'a mut self,
++        reading: &'a Reading,
++    ) -> impl Future<Output = io::Result<()>> + Send + 'a;
++}
++
++/// Erased destination. Each call allocates a boxed future through the adapter.
++pub trait DynAsyncSink: Send {
++    fn record_boxed<'a>(
++        &'a mut self,
++        reading: &'a Reading,
++    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
++}
++
++impl<S: AsyncSink> DynAsyncSink for S {
++    fn record_boxed<'a>(
++        &'a mut self,
++        reading: &'a Reading,
++    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
++        Box::pin(self.record(reading))
++    }
++}
++
++impl AsyncSink for dyn DynAsyncSink + '_ {
++    fn record<'a>(
++        &'a mut self,
++        reading: &'a Reading,
++    ) -> impl Future<Output = io::Result<()>> + Send + 'a {
++        self.record_boxed(reading)
++    }
++}
++
++/// One delivery at a time. A pending destination applies backpressure before
++/// another frame read. Earlier successful deliveries remain on failure.
++///
++/// Dropping a pending destination call can leave an external partial effect.
++/// The current record has already been consumed from the decoder in that case.
++pub async fn ingest_async<R, T, S>(
++    decoder: &mut AsyncDecoder<R>,
++    policy: &mut T,
++    sink: &mut S,
++) -> Result<usize, IngestError>
++where
++    R: AsyncRead + Unpin,
++    T: Transform<Record = Reading, Error = ReadingError>,
++    S: AsyncSink + ?Sized,
++{
++    let mut delivered = 0;
++    while let Some(frame) = decoder.next_frame().await.map_err(IngestError::Framing)? {
++        let reading = policy.transform(frame).map_err(IngestError::Record)?;
++        sink.record(&reading)
++            .await
++            .map_err(IngestError::Destination)?;
++        delivered += 1;
++    }
++    Ok(delivered)
++}
++
++pub struct AsyncDestination<W>(W);
++
++impl<W: AsyncWrite + Unpin> AsyncDestination<W> {
++    pub fn new(writer: W) -> Self {
++        Self(writer)
++    }
++
++    pub async fn finish(mut self) -> io::Result<W> {
++        self.0.flush().await?;
++        Ok(self.0)
++    }
++}
++
++impl<W: AsyncWrite + Unpin + Send> AsyncSink for AsyncDestination<W> {
++    async fn record<'a>(&'a mut self, reading: &'a Reading) -> io::Result<()> {
++        crate::destination::check_line_sensor(&reading.sensor)?;
++        let text = format!("{}={}\n", reading.sensor, reading.value);
++        self.0.write_all(text.as_bytes()).await
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Decoder, Destination, Temperature, ingest};
++    use std::{
++        future::{pending, poll_fn},
++        pin::pin,
++        task::Poll,
++    };
++    use tokio::io::{AsyncReadExt, duplex};
++
++    const INPUT: &[u8] = b"\x00\x05lab=2\x00\x05lab=5";
++
++    #[test]
++    fn rejects_line_delimiters_before_polling_the_writer() {
++        tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap()
++            .block_on(async {
++                let (writer, mut reader) = duplex(1);
++                let mut sink = AsyncDestination::new(writer);
++                let reading = Reading {
++                    sensor: "lab\nroof".into(),
++                    value: 3,
++                };
++                assert_eq!(
++                    sink.record(&reading).await.unwrap_err().kind(),
++                    io::ErrorKind::InvalidInput
++                );
++                drop(sink.finish().await.unwrap());
++                let mut bytes = Vec::new();
++                reader.read_to_end(&mut bytes).await.unwrap();
++                assert!(bytes.is_empty());
++            });
++    }
++
++    #[test]
++    fn erased_async_destination_matches_the_sequential_oracle() {
++        let mut expected = Destination::new(Vec::new());
++        assert_eq!(
++            ingest(&mut Decoder::new(INPUT, 8), &mut Temperature, &mut expected).unwrap(),
++            2
++        );
++        let expected = expected.finish().unwrap();
++
++        tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap()
++            .block_on(async {
++                let (writer, mut reader) = duplex(1);
++                let drain = tokio::spawn(async move {
++                    let mut bytes = Vec::new();
++                    reader.read_to_end(&mut bytes).await.unwrap();
++                    bytes
++                });
++                let mut output = AsyncDestination::new(writer);
++                let erased: &mut dyn DynAsyncSink = &mut output;
++                let mut decoder = AsyncDecoder::new(INPUT, 8);
++                let mut policy = Temperature;
++                fn require_send<T: Send>(value: T) -> T {
++                    value
++                }
++                assert_eq!(
++                    require_send(ingest_async(&mut decoder, &mut policy, erased))
++                        .await
++                        .unwrap(),
++                    2
++                );
++                drop(output.finish().await.unwrap());
++                assert_eq!(drain.await.unwrap(), expected);
++            });
++    }
++
++    #[test]
++    fn cancel_after_real_partial_write_consumes_only_the_first_record() {
++        tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap()
++            .block_on(async {
++                let (writer, mut reader) = duplex(1);
++                let mut sink = AsyncDestination::new(writer);
++                let mut decoder = AsyncDecoder::new(INPUT, 8);
++                let mut policy = Temperature;
++                {
++                    let mut delivery = pin!(ingest_async(&mut decoder, &mut policy, &mut sink));
++                    poll_fn(|cx| {
++                        assert!(delivery.as_mut().poll(cx).is_pending());
++                        Poll::Ready(())
++                    })
++                    .await;
++                }
++                drop(sink.finish().await.unwrap());
++                let mut written = Vec::new();
++                reader.read_to_end(&mut written).await.unwrap();
++                assert_eq!(written, b"l");
++                assert_eq!(decoder.next_frame().await.unwrap(), Some(&b"lab=5"[..]));
++            });
++    }
++
++    #[test]
++    fn paused_destination_keeps_the_next_frame_unread() {
++        #[derive(Default)]
++        struct Paused(Vec<i32>);
++        impl AsyncSink for Paused {
++            async fn record<'a>(&'a mut self, reading: &'a Reading) -> io::Result<()> {
++                self.0.push(reading.value);
++                pending::<()>().await;
++                unreachable!()
++            }
++        }
++
++        tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap()
++            .block_on(async {
++                let mut decoder = AsyncDecoder::new(INPUT, 8);
++                let mut sink = Paused::default();
++                let mut policy = Temperature;
++                {
++                    let mut attempt = pin!(ingest_async(&mut decoder, &mut policy, &mut sink));
++                    poll_fn(|cx| {
++                        assert!(attempt.as_mut().poll(cx).is_pending());
++                        Poll::Ready(())
++                    })
++                    .await;
++                }
++                assert_eq!(sink.0, [2]);
++                assert_eq!(decoder.next_frame().await.unwrap(), Some(&b"lab=5"[..]));
++            });
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 0f052aae944dd29e733dfbe7440739cad157e00b..c742be0322858094ab879f01f48a2d84a130b130 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -49,3 +49,8 @@ pub use concurrent::{ConcurrentError, ingest_concurrent};
+ mod async_decoder;
+ #[cfg(feature = "async-io")]
+ pub use async_decoder::AsyncDecoder;
++
++#[cfg(feature = "async-io")]
++mod async_ingest;
++#[cfg(feature = "async-io")]
++pub use async_ingest::{AsyncDestination, AsyncSink, DynAsyncSink, ingest_async};

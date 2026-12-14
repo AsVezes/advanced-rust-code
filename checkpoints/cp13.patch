@@ -1,0 +1,218 @@
+diff --git a/tests/framing_corpus.rs b/tests/framing_corpus.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..df04096380aeace1a517ec83359a4686bc94445b
+--- /dev/null
++++ b/tests/framing_corpus.rs
+@@ -0,0 +1,212 @@
++#![cfg(feature = "async-io")]
++
++use sensor_ingest::{AsyncDecoder, Decoder, FrameError, HeaderError, encode_frame};
++use tokio::io::{AsyncWriteExt, duplex};
++
++#[derive(Debug, PartialEq, Eq)]
++enum Outcome {
++    End,
++    Empty,
++    TooLarge { declared: usize, limit: usize },
++    Truncated { expected: usize, received: usize },
++}
++
++fn classify(error: FrameError) -> Outcome {
++    match error {
++        FrameError::InvalidLength(HeaderError::Empty) => Outcome::Empty,
++        FrameError::InvalidLength(HeaderError::TooLarge { declared, limit }) => {
++            Outcome::TooLarge { declared, limit }
++        }
++        FrameError::Truncated { expected, received } => Outcome::Truncated { expected, received },
++        other => panic!("unexpected error in corpus: {other:?}"),
++    }
++}
++
++fn sync_outcome(bytes: &[u8], limit: usize) -> (Vec<Vec<u8>>, Outcome) {
++    let mut decoder = Decoder::new(bytes, limit);
++    let mut frames = Vec::new();
++    loop {
++        match decoder.next_frame() {
++            Ok(Some(view)) => frames.push(view.to_vec()),
++            Ok(None) => return (frames, Outcome::End),
++            Err(error) => return (frames, classify(error)),
++        }
++    }
++}
++
++async fn async_outcome(input: &[u8], limit: usize, capacity: usize) -> (Vec<Vec<u8>>, Outcome) {
++    let (mut writer, reader) = duplex(capacity);
++    let bytes = input.to_owned();
++    let writer_task = tokio::spawn(async move { writer.write_all(&bytes).await });
++    let mut decoder = AsyncDecoder::new(reader, limit);
++    let mut frames = Vec::new();
++    let outcome = loop {
++        match decoder.next_frame().await {
++            Ok(Some(view)) => frames.push(view.to_vec()),
++            Ok(None) => break Outcome::End,
++            Err(error) => break classify(error),
++        }
++    };
++    // A malformed stream can end delivery before all bytes are consumed.
++    drop(decoder);
++    let write = writer_task.await.expect("writer panicked");
++    if let Err(error) = write {
++        assert_ne!(outcome, Outcome::End);
++        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
++    }
++    (frames, outcome)
++}
++
++#[test]
++fn every_cut_has_the_expected_delivery_prefix_and_terminal_outcome() {
++    let frames = [b"ab".as_slice(), b"z".as_slice(), b"mno".as_slice()];
++    let bytes = b"\x00\x02ab\x00\x01z\x00\x03mno";
++    let starts = [0, 4, 7];
++    let ends = [4, 7, 12];
++
++    tokio::runtime::Builder::new_current_thread()
++        .build()
++        .unwrap()
++        .block_on(async {
++            for cut in 0..=bytes.len() {
++                let complete = ends.iter().take_while(|&&end| end <= cut).count();
++                let expected_frames = frames[..complete].iter().map(|p| p.to_vec()).collect();
++                let outcome = if complete == ends.len() || cut == starts[complete] {
++                    Outcome::End
++                } else {
++                    let consumed = cut - starts[complete];
++                    if consumed == 1 {
++                        Outcome::Truncated {
++                            expected: 2,
++                            received: 1,
++                        }
++                    } else {
++                        Outcome::Truncated {
++                            expected: frames[complete].len(),
++                            received: consumed - 2,
++                        }
++                    }
++                };
++                let expected = (expected_frames, outcome);
++                let input = &bytes[..cut];
++                assert_eq!(sync_outcome(input, 3), expected, "synchronous cut {cut}");
++                for capacity in [1, 2, 4] {
++                    assert_eq!(
++                        async_outcome(input, 3, capacity).await,
++                        expected,
++                        "async cut {cut}, transport capacity {capacity}"
++                    );
++                }
++            }
++        });
++}
++
++#[test]
++fn seeded_payloads_round_trip_without_requiring_utf8() {
++    let mut state = 0x971a_c341_u32;
++    let mut wire = Vec::new();
++    let mut frames = Vec::new();
++    for length in 1..=96 {
++        let mut payload = Vec::with_capacity(length);
++        for _ in 0..length {
++            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            payload.push((state >> 24) as u8);
++        }
++        let encoded = encode_frame(&payload, 96).unwrap();
++        assert_eq!(&encoded[..2], &(length as u16).to_be_bytes());
++        assert_eq!(&encoded[2..], payload);
++        wire.extend(encoded);
++        frames.push(payload);
++    }
++    let expected = (frames, Outcome::End);
++    assert_eq!(sync_outcome(&wire, 96), expected);
++    tokio::runtime::Builder::new_current_thread()
++        .build()
++        .unwrap()
++        .block_on(async {
++            assert_eq!(async_outcome(&wire, 96, 3).await, expected);
++        });
++}
++
++#[test]
++fn an_invalid_length_after_a_valid_frame_is_terminal() {
++    tokio::runtime::Builder::new_current_thread()
++        .build()
++        .unwrap()
++        .block_on(async {
++            for (input, terminal) in [
++                (&b"\x00\x02ab\x00\x00ignored"[..], Outcome::Empty),
++                (
++                    &b"\x00\x02ab\x00\x04ignored"[..],
++                    Outcome::TooLarge {
++                        declared: 4,
++                        limit: 3,
++                    },
++                ),
++            ] {
++                let expected = (vec![b"ab".to_vec()], terminal);
++                assert_eq!(sync_outcome(input, 3), expected);
++                for capacity in [1, 2, 4] {
++                    assert_eq!(async_outcome(input, 3, capacity).await, expected);
++                }
++            }
++        });
++}
++
++#[test]
++fn permanent_read_failure_after_partial_payload_is_terminal_in_both_decoders() {
++    use std::{
++        io::{self, Read},
++        pin::Pin,
++        task::{Context, Poll},
++    };
++    use tokio::io::{AsyncRead, ReadBuf};
++
++    struct FailedTail(&'static [u8]);
++
++    impl Read for FailedTail {
++        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
++            if buffer.is_empty() {
++                return Ok(0);
++            }
++            if self.0.is_empty() {
++                return Err(io::ErrorKind::ConnectionReset.into());
++            }
++            self.0.read(&mut buffer[..1])
++        }
++    }
++
++    impl AsyncRead for FailedTail {
++        fn poll_read(
++            mut self: Pin<&mut Self>,
++            _: &mut Context<'_>,
++            buffer: &mut ReadBuf<'_>,
++        ) -> Poll<io::Result<()>> {
++            let mut byte = [0];
++            let available = buffer.remaining().min(byte.len());
++            let read = Read::read(&mut *self, &mut byte[..available])?;
++            buffer.put_slice(&byte[..read]);
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    let bytes = b"\x00\x01a\x00\x02z";
++    let mut sync = Decoder::new(FailedTail(bytes), 2);
++    assert_eq!(sync.next_frame().unwrap(), Some(&b"a"[..]));
++    assert!(matches!(sync.next_frame(), Err(FrameError::Io(error))
++        if error.kind() == io::ErrorKind::ConnectionReset));
++    assert_eq!(sync.next_frame().unwrap(), None);
++
++    tokio::runtime::Builder::new_current_thread()
++        .build()
++        .unwrap()
++        .block_on(async {
++            let mut decoder = AsyncDecoder::new(FailedTail(bytes), 2);
++            assert_eq!(decoder.next_frame().await.unwrap(), Some(&b"a"[..]));
++            assert!(
++                matches!(decoder.next_frame().await, Err(FrameError::Io(error))
++            if error.kind() == io::ErrorKind::ConnectionReset)
++            );
++            assert_eq!(decoder.next_frame().await.unwrap(), None);
++        });
++}

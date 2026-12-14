@@ -1,0 +1,84 @@
+diff --git a/src/destination.rs b/src/destination.rs
+index f187658a0957143a30aab56e1b2250d38a16efd5..3dd4344f70ef961bfbbecc4eecef893f0ae23585 100644
+--- a/src/destination.rs
++++ b/src/destination.rs
+@@ -40,3 +40,66 @@ mod tests {
+         }
+     }
+ }
++
++/// A sink receives one already-validated record at a time.
++pub trait Sink {
++    fn record(&mut self, reading: &crate::Reading) -> io::Result<()>;
++}
++
++impl<W: Write> Sink for Destination<W> {
++    fn record(&mut self, reading: &crate::Reading) -> io::Result<()> {
++        check_line_sensor(&reading.sensor)?;
++        writeln!(self.writer, "{}={}", reading.sensor, reading.value)
++    }
++}
++
++pub(crate) fn check_line_sensor(name: &str) -> io::Result<()> {
++    if name.is_empty() || name.contains('=') || name.chars().any(char::is_control) {
++        Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "invalid line-format sensor name",
++        ))
++    } else {
++        Ok(())
++    }
++}
++
++pub fn sink_for<'a>(silent: bool, collected: &'a mut Vec<u8>) -> Box<dyn Sink + 'a> {
++    if silent {
++        Box::new(Destination::new(io::sink()))
++    } else {
++        Box::new(Destination::new(collected))
++    }
++}
++
++#[cfg(test)]
++mod sink_tests {
++    use super::*;
++    use crate::Reading;
++
++    #[test]
++    fn rejects_line_delimiters_without_writing_a_partial_record() {
++        let mut sink = Destination::new(Vec::new());
++        for name in ["", "lab\nroof", "lab\r", "lab=roof", "a\0b"] {
++            let reading = Reading {
++                sensor: name.into(),
++                value: 3,
++            };
++            let error = sink.record(&reading).unwrap_err();
++            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
++        }
++        assert!(sink.finish().unwrap().is_empty());
++    }
++
++    #[test]
++    fn caller_selects_sink_without_naming_its_concrete_type() {
++        let reading = Reading {
++            sensor: "lab".into(),
++            value: -2,
++        };
++        let mut output = Vec::new();
++        sink_for(false, &mut output).record(&reading).unwrap();
++        sink_for(true, &mut output).record(&reading).unwrap();
++        assert_eq!(output, b"lab=-2\n");
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 4dfdac1b35422662241a4efa8f80f3e2307df2ae..c7faf6d0665dde7103ac1bf9ec9d765bb5762d62 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,7 +12,7 @@ mod destination;
+ mod inspect;
+ mod view;
+ 
+-pub use destination::Destination;
++pub use destination::{Destination, Sink, sink_for};
+ pub use inspect::inspect_frames;
+ pub use view::limit_view;
+ 

@@ -1,0 +1,300 @@
+diff --git a/src/concurrent.rs b/src/concurrent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfd45366bee641e38c7ce70bc305911da9958254
+--- /dev/null
++++ b/src/concurrent.rs
+@@ -0,0 +1,283 @@
++//! Ordered ingestion with a bounded handoff between one producer and one sink.
++
++use std::{
++    fmt,
++    io::{self, Read},
++    sync::mpsc::sync_channel,
++    thread,
++};
++
++use crate::{Decoder, IngestError, Reading, ReadingError, Sink, Transform};
++
++const MAX_QUEUE_CAPACITY: usize = 1024;
++
++#[derive(Debug)]
++#[non_exhaustive]
++pub enum ConcurrentError {
++    Ingest(IngestError),
++    ProducerPanicked,
++    InvalidCapacity { requested: usize, limit: usize },
++    StartProducer(io::Error),
++}
++
++impl fmt::Display for ConcurrentError {
++    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Ingest(error) => error.fmt(output),
++            Self::ProducerPanicked => output.write_str("ingestion producer panicked"),
++            Self::InvalidCapacity { requested, limit } => {
++                write!(output, "queue capacity {requested} exceeds limit {limit}")
++            }
++            Self::StartProducer(error) => {
++                write!(output, "could not start ingestion producer: {error}")
++            }
++        }
++    }
++}
++
++impl std::error::Error for ConcurrentError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Ingest(error) => Some(error),
++            Self::StartProducer(error) => Some(error),
++            Self::ProducerPanicked | Self::InvalidCapacity { .. } => None,
++        }
++    }
++}
++
++impl From<IngestError> for ConcurrentError {
++    fn from(error: IngestError) -> Self {
++        Self::Ingest(error)
++    }
++}
++
++/// Deliver in input order. Zero queue capacity uses a rendezvous.
++///
++/// Capacity is capped at 1024 queue slots in this teaching configuration.
++/// An out-of-range value returns an error before reading or spawning.
++///
++/// A framing or record error ends production and lets the sink drain prior
++/// records. A sink error takes precedence, discards queued records, and can
++/// leave the source ahead of the last successful delivery. Closing the queue
++/// wakes a blocked sender but cannot interrupt an in-progress blocking read.
++pub fn ingest_concurrent<R, T, S>(
++    decoder: &mut Decoder<R>,
++    policy: &mut T,
++    destination: &mut S,
++    capacity: usize,
++) -> Result<usize, ConcurrentError>
++where
++    R: Read + Send,
++    T: Transform<Record = Reading, Error = ReadingError> + Send,
++    S: Sink + ?Sized,
++{
++    if capacity > MAX_QUEUE_CAPACITY {
++        return Err(ConcurrentError::InvalidCapacity {
++            requested: capacity,
++            limit: MAX_QUEUE_CAPACITY,
++        });
++    }
++    let (sender, receiver) = sync_channel(capacity);
++    thread::scope(|scope| {
++        let producer = thread::Builder::new()
++            .spawn_scoped(scope, move || -> Result<(), IngestError> {
++                while let Some(frame) = decoder.next_frame().map_err(IngestError::Framing)? {
++                    let reading = policy.transform(frame).map_err(IngestError::Record)?;
++                    if sender.send(reading).is_err() {
++                        break;
++                    }
++                }
++                Ok(())
++            })
++            .map_err(ConcurrentError::StartProducer)?;
++
++        let received = receiver.into_iter().try_fold(0, |delivered, reading| {
++            destination
++                .record(&reading)
++                .map_err(IngestError::Destination)?;
++            Ok::<_, IngestError>(delivered + 1)
++        });
++        // The owning iterator has dropped the receiver before we join.
++        let produced = producer.join();
++        let delivered = received?;
++        produced.map_err(|_| ConcurrentError::ProducerPanicked)??;
++        Ok(delivered)
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Destination, FrameError, Temperature, ingest};
++    use std::{
++        io,
++        sync::{
++            Barrier,
++            mpsc::{TrySendError, sync_channel},
++        },
++    };
++
++    const INPUT: &[u8] = b"\x00\x05lab=2\x00\x05lab=5\x00\x05lab=7";
++
++    struct Bytewise<'a>(&'a [u8]);
++
++    impl Read for Bytewise<'_> {
++        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
++            let count = output.len().min(1);
++            self.0.read(&mut output[..count])
++        }
++    }
++
++    #[test]
++    fn rejects_oversized_capacity_before_reading() {
++        let mut decoder = Decoder::new(INPUT, 8);
++        let mut sink = Destination::new(Vec::new());
++        let result = ingest_concurrent(&mut decoder, &mut Temperature, &mut sink, usize::MAX);
++        assert!(matches!(
++            result,
++            Err(ConcurrentError::InvalidCapacity {
++                requested: usize::MAX,
++                limit: MAX_QUEUE_CAPACITY,
++            })
++        ));
++        assert_eq!(decoder.next_frame().unwrap(), Some(&b"lab=2"[..]));
++        assert!(sink.finish().unwrap().is_empty());
++    }
++
++    #[test]
++    fn matches_sequential_with_single_byte_reads() {
++        let mut sequential = Destination::new(Vec::new());
++        assert_eq!(
++            ingest(
++                &mut Decoder::new(INPUT, 8),
++                &mut Temperature,
++                &mut sequential
++            )
++            .unwrap(),
++            3
++        );
++        let expected = sequential.finish().unwrap();
++        for capacity in [0, 1, 2] {
++            let mut output = Destination::new(Vec::new());
++            assert_eq!(
++                ingest_concurrent(
++                    &mut Decoder::new(Bytewise(INPUT), 8),
++                    &mut Temperature,
++                    &mut output,
++                    capacity,
++                )
++                .unwrap(),
++                3
++            );
++            assert_eq!(output.finish().unwrap(), expected);
++        }
++    }
++
++    #[test]
++    fn drains_the_valid_prefix_before_reporting_a_framing_error() {
++        let mut output = Destination::new(Vec::new());
++        let result = ingest_concurrent(
++            &mut Decoder::new(Bytewise(b"\x00\x05lab=2\x00\x05l"), 8),
++            &mut Temperature,
++            &mut output,
++            1,
++        );
++        assert!(matches!(
++            result,
++            Err(ConcurrentError::Ingest(IngestError::Framing(
++                FrameError::Truncated {
++                    expected: 5,
++                    received: 1,
++                }
++            )))
++        ));
++        assert_eq!(output.finish().unwrap(), b"lab=2\n");
++    }
++
++    #[test]
++    fn exposes_a_record_error_after_earlier_delivery() {
++        let mut output = Destination::new(Vec::new());
++        let result = ingest_concurrent(
++            &mut Decoder::new(&b"\x00\x05lab=2\x00\x03bad"[..], 8),
++            &mut Temperature,
++            &mut output,
++            1,
++        );
++        assert!(matches!(
++            result,
++            Err(ConcurrentError::Ingest(IngestError::Record(
++                ReadingError::MissingSeparator
++            )))
++        ));
++        assert_eq!(output.finish().unwrap(), b"lab=2\n");
++    }
++
++    #[test]
++    fn dropping_the_receiver_before_join_unblocks_a_rendezvous() {
++        struct Reject;
++        impl Sink for Reject {
++            fn record(&mut self, _: &Reading) -> io::Result<()> {
++                Err(io::Error::other("controlled sink failure"))
++            }
++        }
++        let result = ingest_concurrent(
++            &mut Decoder::new(INPUT, 8),
++            &mut Temperature,
++            &mut Reject,
++            0,
++        );
++        assert!(matches!(
++            result,
++            Err(ConcurrentError::Ingest(IngestError::Destination(_)))
++        ));
++    }
++
++    #[test]
++    fn drains_the_prefix_before_returning_producer_panic() {
++        struct PanicsAfterFirst(bool);
++        impl Transform for PanicsAfterFirst {
++            type Record = Reading;
++            type Error = ReadingError;
++
++            fn transform(&mut self, frame: &[u8]) -> Result<Reading, ReadingError> {
++                assert!(!self.0, "controlled producer panic");
++                self.0 = true;
++                Temperature.transform(frame)
++            }
++        }
++
++        let mut output = Destination::new(Vec::new());
++        let failed = ingest_concurrent(
++            &mut Decoder::new(INPUT, 8),
++            &mut PanicsAfterFirst(false),
++            &mut output,
++            0,
++        );
++        assert!(matches!(failed, Err(ConcurrentError::ProducerPanicked)));
++        assert_eq!(output.finish().unwrap(), b"lab=2\n");
++    }
++
++    #[test]
++    fn observes_capacity_while_the_consumer_is_held_back() {
++        let (sender, receiver) = sync_channel(1);
++        let ready = Barrier::new(2);
++        thread::scope(|scope| {
++            let ready = &ready;
++            let worker = scope.spawn(move || {
++                sender.send(1).unwrap();
++                let overflow = sender.try_send(2);
++                ready.wait();
++                let second = match overflow {
++                    Err(TrySendError::Full(item)) => item,
++                    other => panic!("expected full queue, got {other:?}"),
++                };
++                sender.send(second).unwrap();
++            });
++            ready.wait();
++            assert_eq!(receiver.recv().unwrap(), 1);
++            assert_eq!(receiver.recv().unwrap(), 2);
++            worker.join().unwrap();
++        });
++        assert!(receiver.recv().is_err());
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index c16dc008d0cb2824515c8edd1519f99a465c812b..923fd0d7c5776a8babe83e211880d50f3455cdd6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -41,3 +41,6 @@ pub use schema::RecordSchema;
+ 
+ #[cfg(feature = "derive")]
+ pub use sensor_ingest_macros::{RecordSchema, field_names, label};
++
++mod concurrent;
++pub use concurrent::{ConcurrentError, ingest_concurrent};

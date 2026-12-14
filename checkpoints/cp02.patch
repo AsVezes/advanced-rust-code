@@ -1,0 +1,127 @@
+diff --git a/src/destination.rs b/src/destination.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f187658a0957143a30aab56e1b2250d38a16efd5
+--- /dev/null
++++ b/src/destination.rs
+@@ -0,0 +1,42 @@
++use std::io::{self, Write};
++
++/// A destination that requires an explicit call to finish for flush errors.
++pub struct Destination<W> {
++    writer: W,
++}
++
++impl<W: Write> Destination<W> {
++    pub fn new(writer: W) -> Self {
++        Self { writer }
++    }
++
++    pub fn finish(mut self) -> io::Result<W> {
++        self.writer.flush()?;
++        Ok(self.writer)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    struct FlushFailure;
++
++    impl Write for FlushFailure {
++        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++            Ok(bytes.len())
++        }
++
++        fn flush(&mut self) -> io::Result<()> {
++            Err(io::Error::other("fixture flush failure"))
++        }
++    }
++
++    #[test]
++    fn finish_returns_the_flush_failure() {
++        match Destination::new(FlushFailure).finish() {
++            Ok(_) => panic!("flush was required"),
++            Err(error) => assert_eq!(error.to_string(), "fixture flush failure"),
++        }
++    }
++}
+diff --git a/src/inspect.rs b/src/inspect.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8bf86c1f7614d2ef41332947e35cc84c8a52a69
+--- /dev/null
++++ b/src/inspect.rs
+@@ -0,0 +1,31 @@
++use std::io::Read;
++
++use crate::{Decoder, FrameError};
++
++/// Observe each frame without extending the lifetime of its borrow.
++pub fn inspect_frames<R, F>(decoder: &mut Decoder<R>, mut observe: F) -> Result<usize, FrameError>
++where
++    R: Read,
++    F: for<'frame> FnMut(&'frame [u8]),
++{
++    let mut count = 0;
++    while let Some(frame) = decoder.next_frame()? {
++        observe(frame);
++        count += 1;
++    }
++    Ok(count)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn callback_keeps_owned_summary() {
++        let mut decoder = Decoder::new(&b"\x00\x03abc\x00\x01z"[..], 3);
++        let mut sizes = Vec::new();
++        let count = inspect_frames(&mut decoder, |frame| sizes.push(frame.len())).unwrap();
++        assert_eq!(count, 2);
++        assert_eq!(sizes, [3, 1]);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 698520d626a467c77922335af67f2154647cf4c9..e207ea56672e37c0c06a896ad3bd973703e125ed 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -7,3 +7,11 @@ pub use frame::{HeaderError, payload_length};
+ mod decoder;
+ 
+ pub use decoder::{Decoder, FrameError};
++
++mod destination;
++mod inspect;
++mod view;
++
++pub use destination::Destination;
++pub use inspect::inspect_frames;
++pub use view::limit_view;
+diff --git a/src/view.rs b/src/view.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4dd5f275a2e235f3ee4e86107d1bc89956fb42e5
+--- /dev/null
++++ b/src/view.rs
+@@ -0,0 +1,20 @@
++/// The returned bytes borrow from frame alone.
++pub fn limit_view<'frame>(frame: &'frame [u8], limit: &usize) -> &'frame [u8] {
++    &frame[..frame.len().min(*limit)]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn view_outlives_temporary_configuration() {
++        let frame = *b"abc";
++        let view;
++        {
++            let max = 2;
++            view = limit_view(&frame, &max);
++        }
++        assert_eq!(view, b"ab");
++    }
++}

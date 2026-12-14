@@ -1,0 +1,103 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index f1ed3003167b9531e60a17d41b3b04ae734151d5..f06ba3014bda0007efe62e840ee78ea963872122 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,7 @@
+ name = "sensor-ingest"
+ version = "0.1.0"
+ edition = "2024"
++rust-version = "1.85"
+ publish = false
+ 
+ [features]
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..3864fb55fe79e4a84b5d3c6228478427b858b424
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,28 @@
++# Sensor ingest · CP14 source bundle
++
++Educational Rust 2024 source for the Advanced Rust project. Both crates have
++publishing disabled. Build and test locally from the extracted package root.
++
++The packaged library and its macro crate require Rust 1.85 or later.
++The locked source package was tested with Rust and Cargo 1.85.0 and 1.99.1 on
++Linux x86_64. The full book needs Rust 1.86 or later for its trait-object
++upcasting exercise. A newly resolved dependency graph needs its own checks.
++
++    cargo fetch --locked
++    cargo test --offline --locked --no-default-features
++    cargo test --offline --locked
++    cargo test --offline --locked --all-features
++
++The default feature enables reporting. Enable `async-io` for the optional Tokio
++adapter and `derive` for the optional procedural macros. The core synchronous
++API works with all optional features disabled. The companion macro package is
++a sibling workspace member under `macros/` and is included in this source bundle.
++
++A downstream Cargo package can depend on this directory using a path dependency
++and choose its own enabled features. The lockfile accompanies this reproduction
++route. A downstream package resolves its own graph unless it explicitly seeds
++its own lockfile from the reference graph.
++
++Review the manifests and resolved dependency list when preparing attribution
++for any later distribution. This local bundle contains original project source
++and dependency declarations. It does not vendor the dependency source code.
+diff --git a/macros/Cargo.toml b/macros/Cargo.toml
+index d49cbb2351026a69e301ba197cc17c02b9f302b2..3d5f10ac35dd1a967fd6c2e244d9535690942871 100644
+--- a/macros/Cargo.toml
++++ b/macros/Cargo.toml
+@@ -2,6 +2,7 @@
+ name = "sensor-ingest-macros"
+ version = "0.1.0"
+ edition = "2024"
++rust-version = "1.85"
+ publish = false
+ 
+ [lib]
+diff --git a/tools/package_local.py b/tools/package_local.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbe20d5e9719b40be44c9b9c79b5bccdd7eba14f
+--- /dev/null
++++ b/tools/package_local.py
+@@ -0,0 +1,39 @@
++"""Build a reproducible private source bundle from a CP14 working copy."""
++
++import argparse
++from pathlib import Path
++from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    project = Path(__file__).resolve().parents[1]
++    required = (
++        "Cargo.toml", "Cargo.lock", "README.md", "src/lib.rs", "macros/Cargo.toml",
++        "macros/src/lib.rs", "examples/poll_wake.rs", "tests/framing_corpus.rs",
++    )
++    files = {project / name for name in required}
++    for directory in ("src", "macros/src", "tests", "examples"):
++        files.update((project / directory).rglob("*.rs"))
++
++    # Preflight the inventory before creating the archive. Following a link
++    # would make the package depend on files beyond their declared paths.
++    members = {}
++    for file in files:
++        name = file.relative_to(project).as_posix()
++        if not file.is_file():
++            parser.error(f"missing package source: {name}")
++        if file.resolve() != file:
++            parser.error(f"linked package source: {name}")
++        members[name] = file
++
++    with ZipFile(args.output, "x", compression=ZIP_DEFLATED) as bundle:
++        for name in sorted(members):
++            member = ZipInfo(f"sensor-ingest/{name}")
++            bundle.writestr(member, members[name].read_bytes(), compress_type=ZIP_DEFLATED)
++
++
++if __name__ == "__main__":
++    main()
